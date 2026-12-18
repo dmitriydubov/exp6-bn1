@@ -5,6 +5,9 @@ import com.example.billing.domain.AccountStatus;
 import com.example.billing.domain.AuditEvent;
 import com.example.billing.domain.Invoice;
 import com.example.billing.domain.InvoiceStatus;
+import com.example.billing.domain.Money;
+import com.example.billing.domain.Payment;
+import com.example.billing.domain.PaymentStatus;
 import com.example.billing.domain.Plan;
 import com.example.billing.domain.Subscription;
 import com.example.billing.domain.SubscriptionStatus;
@@ -36,6 +39,7 @@ public final class BillingTestFixture {
     private final Map<String, Subscription> subMap = new LinkedHashMap<>();
     private final Map<String, UsageRecord> usageMap = new LinkedHashMap<>();
     private final Map<String, Invoice> invoiceMap = new LinkedHashMap<>();
+    private final Map<String, Payment> paymentMap = new LinkedHashMap<>();
     private final List<AuditEvent> eventList = new ArrayList<>();
 
     public final Clock clock = new Clock() {
@@ -186,6 +190,11 @@ public final class BillingTestFixture {
         }
 
         @Override
+        public Optional<Invoice> findByIdForUpdate(String id) {
+            return findById(id);
+        }
+
+        @Override
         public List<Invoice> findByAccount(String accountId) {
             return invoiceMap.values().stream()
                     .filter(i -> i.accountId().equals(accountId))
@@ -213,6 +222,86 @@ public final class BillingTestFixture {
                         status, cur.issuedAt(), paidAt));
             }
         }
+
+        @Override
+        public boolean updateStatusIfStatus(String id, InvoiceStatus expectedStatus, InvoiceStatus newStatus, Instant paidAt) {
+            Invoice cur = invoiceMap.get(id);
+            if (cur == null || cur.status() != expectedStatus) {
+                return false;
+            }
+            updateStatus(id, newStatus, paidAt);
+            return true;
+        }
+    };
+
+    public final PaymentRepository payments = new PaymentRepository() {
+        @Override
+        public Optional<Payment> findById(String id) {
+            return Optional.ofNullable(paymentMap.get(id));
+        }
+
+        @Override
+        public Optional<Payment> findByIdForUpdate(String id) {
+            return findById(id);
+        }
+
+        @Override
+        public Optional<Payment> findByIdempotencyKey(String invoiceId, String idempotencyKey) {
+            return paymentMap.values().stream()
+                    .filter(p -> p.invoiceId().equals(invoiceId) && p.idempotencyKey().equals(idempotencyKey))
+                    .findFirst();
+        }
+
+        @Override
+        public Optional<Payment> findPendingByInvoice(String invoiceId) {
+            return paymentMap.values().stream()
+                    .filter(p -> p.invoiceId().equals(invoiceId) && p.status() == PaymentStatus.PENDING)
+                    .findFirst();
+        }
+
+        @Override
+        public List<Payment> findByInvoice(String invoiceId) {
+            return paymentMap.values().stream().filter(p -> p.invoiceId().equals(invoiceId)).toList();
+        }
+
+        @Override
+        public List<Payment> findStuckPending(Instant cutoffInclusive, int limit) {
+            return paymentMap.values().stream()
+                    .filter(p -> p.status() == PaymentStatus.PENDING && !p.createdAt().isAfter(cutoffInclusive))
+                    .limit(limit)
+                    .toList();
+        }
+
+        @Override
+        public boolean insertIfAbsent(Payment payment) {
+            boolean duplicate = paymentMap.values().stream().anyMatch(
+                    p -> p.invoiceId().equals(payment.invoiceId()) && p.idempotencyKey().equals(payment.idempotencyKey()));
+            if (duplicate || paymentMap.containsKey(payment.id())) {
+                return false;
+            }
+            paymentMap.put(payment.id(), payment);
+            return true;
+        }
+
+        @Override
+        public boolean updateFromPending(Payment payment) {
+            Payment cur = paymentMap.get(payment.id());
+            if (cur == null || cur.status() != PaymentStatus.PENDING) {
+                return false;
+            }
+            paymentMap.put(payment.id(), payment);
+            return true;
+        }
+
+        @Override
+        public void updateRefunded(String paymentId, Money refundedAmount, PaymentStatus status, Instant updatedAt) {
+            Payment cur = paymentMap.get(paymentId);
+            if (cur != null) {
+                paymentMap.put(paymentId, new Payment(cur.id(), cur.invoiceId(), cur.accountId(), cur.idempotencyKey(),
+                        cur.amount(), refundedAmount, status, cur.chargeId(), cur.failureReason(),
+                        cur.attempts(), cur.createdAt(), updatedAt));
+            }
+        }
     };
 
     public final AuditEventRepository auditEvents = new AuditEventRepository() {
@@ -236,7 +325,7 @@ public final class BillingTestFixture {
             subscriptions, accountService, planService, invoices, auditService, ids, clock);
     public final UsageService usageService = new UsageService(usage, subscriptionService, planService, ids, clock);
     public final InvoiceService invoiceService = new InvoiceService(
-            invoices, subscriptions, accountService, planService, usageService, auditService, ids, clock);
+            invoices, subscriptions, payments, accountService, planService, usageService, auditService, ids, clock);
 
     public void setNow(Instant nextNow) {
         this.now = nextNow;

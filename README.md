@@ -3,7 +3,7 @@
 Сервис биллинга подписок и квот потребления для корпоративных клиентов: тарифные планы, организации, жизненный цикл
 подписок, идемпотентный приём событий потребления, выставление и оплата счетов, транзакционный аудит.
 
-Стек: Java 21, Gradle 8.14 (`./gradlew`), Spring Boot 4.0.7, Spring JDBC (`JdbcClient`), H2 (режим PostgreSQL), JUnit 6.
+Стек: Java 21, Gradle 8.14 (`./gradlew`), Spring Boot 4.0.7, Spring JDBC (`JdbcClient`), Flyway, H2 (режим PostgreSQL), JUnit 6.
 
 ```bash
 ./gradlew test
@@ -16,11 +16,14 @@
 
 | Пакет | Назначение | Разрешённые зависимости |
 |---|---|---|
-| `domain` | `Money`, `Plan`, `Account`, `Subscription`, `UsageRecord`, `Invoice`, `AuditEvent`, `SubscriptionPolicy`, `InvoiceCalculator` | нет |
-| `application` | транзакционные сервисы, порты хранилищ, валидация входа, `BillingException` | `domain` |
-| `adapter.persistence` | SQL-репозитории на `JdbcClient` поверх `schema.sql` | `application`, `domain` |
+| `domain` | `Money`, `Plan`, `Account`, `Subscription`, `UsageRecord`, `Invoice`, `AuditEvent`, `Payment`, `Refund`, `OutboxEvent`, `PaymentGatewayEvent`, `SubscriptionPolicy`, `InvoiceCalculator`, `PaymentPolicy` | нет |
+| `application` | транзакционные сервисы и шаги записи, оркестраторы платежей, возвратов, сверки и outbox, порты хранилищ и шлюза, валидация входа, `BillingException` | `domain` |
+| `adapter.persistence` | SQL-репозитории на `JdbcClient` поверх миграций Flyway (`V1__baseline.sql`, `V2__payments.sql`) | `application`, `domain` |
 | `adapter.web` | HTTP-контроллеры, JSON-представления, маппинг ошибок | `application`, `domain` |
-| `config` | сборка бинов инфраструктуры (`Clock`, `IdGenerator`, репозитории) и сервисов | `adapter`, `application`, `domain` |
+| `adapter.gateway` | HTTP-клиент платёжного шлюза на `RestClient` с таймаутами | `application`, `domain` |
+| `adapter.outbox` | адаптер публикации событий outbox в лог | `application`, `domain` |
+| `adapter.scheduling` | фоновые задачи сверки зависших операций и публикации outbox | `application` |
+| `config` | сборка бинов инфраструктуры (`Clock`, `IdGenerator`, репозитории), сервисов, свойств и планировщика | `adapter`, `application`, `domain` |
 
 ## Инварианты и соглашения
 
@@ -30,7 +33,12 @@
 - Стоимость периода по тарифу составляет `seats × basePrice`, включённая квота периода — `seats × includedUnits`. При создании подписки в той же транзакции выпускается счёт `RECURRING` в статусе `OPEN`.
 - Приём потребления идемпотентен по паре `(subscriptionId, idempotencyKey)`: первая запись возвращает `201` (`replayed: false`), повтор с теми же `metric`, `units`, `recordedAt` — `200` (`replayed: true`), повтор с другими параметрами — `409 IDEMPOTENCY_CONFLICT`.
 - Закрытие периода (`close-period`) доступно для `ACTIVE`-подписки при `today >= periodEnd` (UTC): при `usedUnits > seats × includedUnits` выпускается счёт `OVERAGE`, период подписки сдвигается вперёд с проверкой оптимистической версии `version`, выпускается счёт `RECURRING` следующего периода.
-- Любой отказ возвращается в формате `{"error": "<КОД>", "detail": "<подробность>"}`: `400 VALIDATION` (`detail` — имя поля или `body`), `404 NOT_FOUND`, `409` конфликт уникальности или версии, `422` нарушение бизнес-правила.
+- Любой отказ возвращается в формате `{"error": "<КОД>", "detail": "<подробность>"}`: `400 VALIDATION` (`detail` — имя поля или `body`), `401 INVALID_SIGNATURE` / `STALE_SIGNATURE`, `404 NOT_FOUND`, `409` конфликт уникальности, версии, блокировки БД (`CONCURRENT_MODIFICATION`) или активного платежа (`PAYMENT_IN_PROGRESS`), `422` нарушение бизнес-правила (в том числе `PAYMENT_NOT_REFUNDABLE`, `REFUND_EXCEEDS_PAYMENT`).
+- Оплата счёта через шлюз (`POST /api/invoices/{invoiceId}/payments`) идемпотентна по `(invoiceId, idempotencyKey)` и всегда выполняется на полный `total` счёта: платёж сохраняется в `PENDING` в отдельной транзакции, вызов шлюза (`POST /v1/charges`) с повторами и экспоненциальным отступом выполняется вне транзакции БД, итог записывается условно из `PENDING` с блокировкой строки счёта. Одновременно у счёта допускается не более одного платежа `PENDING`; при наличии `PENDING`-платежа ручные `pay` и `void` отклоняются с `409 PAYMENT_IN_PROGRESS`.
+- Вебхуки шлюза (`POST /api/payment-gateway/webhooks`) проверяются до разбора JSON по сырым байтам тела и заголовку `Gateway-Signature: t=<unix>,v1=<hmac-sha256>` в окне `signature-tolerance` за постоянное время, дедуплицируются по `eventId` и переводят платёж из `PENDING` не более одного раза (`APPLIED`, `DUPLICATE`, `UNKNOWN_PAYMENT`, `ALREADY_FINAL`).
+- События `INVOICE_PAID`, `PAYMENT_FAILED` и `PAYMENT_REFUNDED` записываются в `outbox_events` в той же транзакции, что и смена состояния (у счёта не более одного события `INVOICE_PAID`), и публикуются фоновой задачей в порядке `seq` вне транзакции БД.
+- Частичный возврат (`POST /api/payments/{paymentId}/refunds`) идемпотентен по `(paymentId, idempotencyKey)` (при другой сумме — `409 IDEMPOTENCY_CONFLICT`), доступен для `SUCCEEDED` и `PARTIALLY_REFUNDED`; под блокировкой строки платежа сумма `SUCCEEDED` и `PENDING` возвратов никогда не превышает сумму платежа, счёт после возврата остаётся `PAID`.
+- Сверка (`POST /api/payments/reconcile` и фоновая задача) проверяет платежи и возвраты `PENDING`, созданные не позже `clock.instant() − stuck-after`, запрашивает статус в шлюзе вне транзакции БД и условно переводит их в итоговый статус (`SUCCEEDED` или `FAILED`: `DECLINED:...`, `NOT_CHARGED`, `FAILED`, `NOT_REFUNDED`).
 
 ## HTTP API
 
@@ -55,6 +63,13 @@
 | `GET /api/subscriptions/{subscriptionId}/usage` | — | `200` записи потребления подписки |
 | `GET /api/subscriptions/{subscriptionId}/quota` | — | `200` снимок квоты текущего периода |
 | `GET /api/invoices/{invoiceId}` | — | `200` счёт со строками |
-| `POST /api/invoices/{invoiceId}/pay` | — | `200` оплаченный счёт (`PAID`); `422 INVOICE_NOT_OPEN` |
-| `POST /api/invoices/{invoiceId}/void` | — | `200` аннулированный счёт (`VOID`); `422 INVOICE_NOT_OPEN` |
+| `POST /api/invoices/{invoiceId}/pay` | — | `200` оплаченный счёт (`PAID`); `409 PAYMENT_IN_PROGRESS`; `422 INVOICE_NOT_OPEN` |
+| `POST /api/invoices/{invoiceId}/void` | — | `200` аннулированный счёт (`VOID`); `409 PAYMENT_IN_PROGRESS`; `422 INVOICE_NOT_OPEN` |
 | `GET /api/audit-events?entityType=…&entityId=…` | — | `200` события аудита сущности в порядке записи |
+| `POST /api/invoices/{invoiceId}/payments` | `{"idempotencyKey"}` | `201` итоговый платёж (`SUCCEEDED` / `FAILED`) / `202` (`PENDING`) / `200` повтор (`replayed: true`); `404 NOT_FOUND`; `409 PAYMENT_IN_PROGRESS`; `422 INVOICE_NOT_OPEN` |
+| `GET /api/invoices/{invoiceId}/payments` | — | `200` платежи счёта в порядке создания; `404 NOT_FOUND` |
+| `GET /api/payments/{paymentId}` | — | `200` платёж (`replayed: false`); `404 NOT_FOUND` |
+| `POST /api/payments/{paymentId}/refunds` | `{"idempotencyKey", "amount"}` | `201` итоговый возврат (`SUCCEEDED` / `FAILED`) / `202` (`PENDING`) / `200` повтор; `404 NOT_FOUND`; `409 IDEMPOTENCY_CONFLICT`; `422 PAYMENT_NOT_REFUNDABLE`, `REFUND_EXCEEDS_PAYMENT` |
+| `GET /api/payments/{paymentId}/refunds` | — | `200` возвраты платежа в порядке создания; `404 NOT_FOUND` |
+| `POST /api/payment-gateway/webhooks` | сырое JSON-тело + заголовок `Gateway-Signature` | `200` `{"eventId", "outcome"}` (`APPLIED`, `DUPLICATE`, `UNKNOWN_PAYMENT`, `ALREADY_FINAL`); `401 INVALID_SIGNATURE`, `STALE_SIGNATURE`; `400 VALIDATION` |
+| `POST /api/payments/reconcile` | — | `200` `{"checked", "succeeded", "failed", "stillPending"}` |

@@ -1,0 +1,3 @@
+# Waivers for risk classes not applicable to the specified contract.
+risk-volume src/main/java/com/example/billing/adapter/persistence/JdbcPaymentRepository.java: Specification requires returning all payments for an invoice without pagination; cardinality is bounded to a small number of attempts per invoice.
+risk-volume src/main/java/com/example/billing/adapter/persistence/JdbcRefundRepository.java: Specification requires returning all refunds for a payment without pagination; cardinality is bounded to a small number of partial refunds per payment.
