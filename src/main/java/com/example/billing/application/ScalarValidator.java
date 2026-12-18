@@ -1,6 +1,7 @@
 package com.example.billing.application;
 
 import com.example.billing.domain.Money;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
@@ -11,6 +12,10 @@ import java.time.format.DateTimeParseException;
 public final class ScalarValidator {
 
     private static final int MAX_TEMPORAL_LENGTH = 64;
+    private static final int MAX_MONEY_LENGTH = 64;
+    private static final int MAX_MONEY_INTEGER_DIGITS = 12;
+    private static final int MIN_POSITIVE_MONEY_ORDER = -1;
+    private static final int MONEY_SCALE = 2;
     private static final int MAX_SEATS = 10_000;
 
     private ScalarValidator() {
@@ -30,6 +35,31 @@ public final class ScalarValidator {
             throw BillingException.invalid(field);
         }
         return parsed;
+    }
+
+    public static Money requireRefundAmount(String raw, String field) {
+        String trimmed = InputValidator.requireBounded(raw, MAX_MONEY_LENGTH, field);
+        BigDecimal parsed;
+        try {
+            parsed = new BigDecimal(trimmed);
+        } catch (NumberFormatException ex) {
+            throw BillingException.invalid(field, ex);
+        }
+        if (parsed.signum() <= 0) {
+            throw BillingException.invalid(field);
+        }
+        long integerDigits = (long) parsed.precision() - (long) parsed.scale();
+        if (integerDigits > MAX_MONEY_INTEGER_DIGITS || integerDigits < MIN_POSITIVE_MONEY_ORDER) {
+            throw BillingException.invalid(field);
+        }
+        if (parsed.stripTrailingZeros().scale() > MONEY_SCALE) {
+            throw BillingException.invalid(field);
+        }
+        Money money = Money.ofDecimal(parsed);
+        if (!money.isPositive()) {
+            throw BillingException.invalid(field);
+        }
+        return money;
     }
 
     public static int requireSeats(Integer raw, String field) {
